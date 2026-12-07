@@ -61,6 +61,225 @@ jobs:
           printf '%s\tMonster Hunter Rise\t\tno\t\tbombastompa\n' "$RISE" >> peanuts/games.tsv
           python3 peanuts/scripts/games_catalog.py
           python3 dm/tools/tests/test_android_games.py
+          cat > /tmp/v2.patch <<'PATCH_END'
+          diff --git a/android/app/build.gradle b/android/app/build.gradle
+          index 8049d052..b067ce2d 100644
+          --- a/android/app/build.gradle
+          +++ b/android/app/build.gradle
+          @@ -473,7 +473,7 @@ android {
+                   debug { jniDebuggable true }
+                   release {
+                       minifyEnabled false
+          -            debuggable !(nxLive || nxRelease)       // bring-up builds: run-as and the app's files stay reachable over adb; the release is not debuggable (PEANUTS: nxRelease too)
+          +            debuggable false       // bring-up builds: run-as and the app's files stay reachable over adb; the release is not debuggable (PEANUTS: nxRelease too)
+                       signingConfig nxLive || nxRelease ? signingConfigs.live : signingConfigs.debug
+                   }
+               }
+          diff --git a/android/app/src/main/java/dev/nxnative/android/MainActivity.java b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+          index e5dd59d4..1c37a13a 100644
+          --- a/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+          +++ b/android/app/src/main/java/dev/nxnative/android/MainActivity.java
+          @@ -62,6 +62,7 @@ public final class MainActivity extends Activity {
+
+               @Override protected void onCreate(Bundle saved) {
+                   super.onCreate(saved);
+          +        dev.peanuts.ui.CrashNote.start(this);
+                   Prefs.dropXboxSwap(this);   // PEANUTS: Xbox button label swap removed
+                   if (saved != null) settingsPage = saved.getBoolean("settings");
+                   if (saved != null && saved.getString("game_settings") != null)   // a fold or unfold makes the activity again: the game's settings page stays open
+          diff --git a/android/app/src/main/java/dev/peanuts/ui/CrashNote.java b/android/app/src/main/java/dev/peanuts/ui/CrashNote.java
+          new file mode 100644
+          index 00000000..215f1849
+          --- /dev/null
+          +++ b/android/app/src/main/java/dev/peanuts/ui/CrashNote.java
+          @@ -0,0 +1,107 @@
+          +package dev.peanuts.ui;
+          +
+          +import android.app.Activity;
+          +import android.app.ActivityManager;
+          +import android.app.AlertDialog;
+          +import android.app.ApplicationExitInfo;
+          +import android.content.ClipData;
+          +import android.content.ClipboardManager;
+          +import android.content.Context;
+          +import android.content.SharedPreferences;
+          +import android.os.Environment;
+          +import android.os.Handler;
+          +import android.os.Looper;
+          +import android.util.Log;
+          +
+          +import java.io.ByteArrayOutputStream;
+          +import java.io.File;
+          +import java.io.FileOutputStream;
+          +import java.io.InputStream;
+          +import java.nio.charset.StandardCharsets;
+          +import java.util.Map;
+          +
+          +/** MHRise test build only: says why the launcher crashed or where its folder scan hangs, on screen and in Download/peanuts-mhrise-crash.txt */
+          +public final class CrashNote {
+          +    private CrashNote() {}
+          +    private static boolean installed;
+          +
+          +    public static void start(Activity a) {
+          +        Context c = a.getApplicationContext();
+          +        if (!installed) {
+          +            installed = true;
+          +            Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+          +            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+          +                try { c.getSharedPreferences("crash_note", 0).edit().putString("java", "Thread " + t.getName() + "\n" + Log.getStackTraceString(e)).commit(); } catch (Throwable ignored) { }
+          +                if (old != null) old.uncaughtException(t, e);
+          +            });
+          +        }
+          +        new Thread(() -> {
+          +            try {
+          +                String s = last(c);
+          +                if (s != null) show(a, "The app closed last time", s);
+          +            } catch (Throwable t) { Log.w("peanuts", "crash note: " + t); }
+          +        }, "crash-note").start();
+          +    }
+          +
+          +    private static String last(Context c) throws Exception {
+          +        SharedPreferences p = c.getSharedPreferences("crash_note", 0);
+          +        long seen = p.getLong("seen", 0);
+          +        ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+          +        for (ApplicationExitInfo e : am.getHistoricalProcessExitReasons(c.getPackageName(), 0, 16)) {
+          +            if (!c.getPackageName().equals(e.getProcessName())) continue;
+          +            int r = e.getReason();
+          +            if (r != ApplicationExitInfo.REASON_CRASH && r != ApplicationExitInfo.REASON_CRASH_NATIVE && r != ApplicationExitInfo.REASON_ANR) continue;
+          +            if (e.getTimestamp() <= seen) return null;
+          +            StringBuilder s = new StringBuilder(r == ApplicationExitInfo.REASON_CRASH ? "Java crash" : r == ApplicationExitInfo.REASON_ANR ? "Not responding" : "Native crash");
+          +            s.append(": ").append(e.getDescription()).append('\n');
+          +            String java = p.getString("java", null);
+          +            if (r == ApplicationExitInfo.REASON_CRASH && java != null) s.append(java);
+          +            else try (InputStream in = e.getTraceInputStream()) { if (in != null) s.append(text(in)); }
+          +            p.edit().putLong("seen", e.getTimestamp()).remove("java").commit();
+          +            return s.toString();
+          +        }
+          +        return null;
+          +    }
+          +
+          +    /** A trace's readable text: an ANR's is text, a native crash's is a protobuf with the abort message and the frames' names as plain strings */
+          +    private static String text(InputStream in) throws java.io.IOException {
+          +        ByteArrayOutputStream run = new ByteArrayOutputStream();
+          +        StringBuilder out = new StringBuilder();
+          +        byte[] b = new byte[65536];
+          +        int n, total = 0;
+          +        while (total < (4 << 20) && out.length() < 6000 && (n = in.read(b)) > 0) {
+          +            total += n;
+          +            for (int i = 0; i < n && out.length() < 6000; i++) {
+          +                if (b[i] >= 0x20 && b[i] < 0x7f) { run.write(b[i]); continue; }
+          +                if (run.size() >= 6) out.append(new String(run.toByteArray(), StandardCharsets.US_ASCII)).append('\n');
+          +                run.reset();
+          +            }
+          +        }
+          +        return out.toString();
+          +    }
+          +
+          +    /** A minute into a scan that has not ended: what its thread does */
+          +    static void watchScan(Activity a, java.util.function.BooleanSupplier scanning) {
+          +        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+          +            if (!scanning.getAsBoolean()) return;
+          +            for (Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
+          +                if (!"peanuts-scan".equals(t.getKey().getName())) continue;
+          +                StringBuilder s = new StringBuilder("State " + t.getKey().getState() + ", reading " + LibraryScanner.at + "\n");
+          +                for (StackTraceElement e : t.getValue()) s.append("  at ").append(e).append('\n');
+          +                show(a, "The folder scan is slow or stuck", s.toString());
+          +                return;
+          +            }
+          +        }, 60000);
+          +    }
+          +
+          +    private static void show(Activity a, String title, String s) {
+          +        try (FileOutputStream o = new FileOutputStream(new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "peanuts-mhrise-crash.txt"))) {
+          +            o.write((title + "\n" + s).getBytes(StandardCharsets.UTF_8));
+          +        } catch (java.io.IOException | RuntimeException e) { Log.w("peanuts", "crash note: " + e); }
+          +        a.runOnUiThread(() -> {
+          +            if (a.isFinishing() || a.isDestroyed()) return;
+          +            new AlertDialog.Builder(a).setTitle(title).setMessage(s).setPositiveButton("Close", null)
+          +                    .setNeutralButton("Copy", (d, w) -> ((ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("crash", s))).show();
+          +        });
+          +    }
+          +}
+          diff --git a/android/app/src/main/java/dev/peanuts/ui/Library.java b/android/app/src/main/java/dev/peanuts/ui/Library.java
+          index bff52fd1..67245c5e 100644
+          --- a/android/app/src/main/java/dev/peanuts/ui/Library.java
+          +++ b/android/app/src/main/java/dev/peanuts/ui/Library.java
+          @@ -582,6 +582,7 @@ public final class Library {
+                   if (scanning) return;
+                   scanning = true;
+                   render();
+          +        CrashNote.watchScan(a, () -> scanning);
+                   new Thread(() -> { try {
+                       List<LibraryScanner.Title> t = new LibraryScanner(a).scan();
+                       // a scanned game that is ready and not in upstream's list goes into it: its card is then Banana's own
+          diff --git a/android/app/src/main/java/dev/peanuts/ui/LibraryScanner.java b/android/app/src/main/java/dev/peanuts/ui/LibraryScanner.java
+          index 722ba3ad..df08dcd3 100644
+          --- a/android/app/src/main/java/dev/peanuts/ui/LibraryScanner.java
+          +++ b/android/app/src/main/java/dev/peanuts/ui/LibraryScanner.java
+          @@ -376,7 +376,9 @@ final class LibraryScanner {
+               }
+
+               /** The titles in a file: a .nup's packages, or an NSP/XCI's probe (cached), or its name's title ID */
+          +    static volatile String at = "";   // the file being read (CrashNote)
+               List<Source> probe(File f) {
+          +        at = f.getPath();
+                   String l = f.getName().toLowerCase(Locale.ROOT);
+                   if (l.endsWith(".nup")) {
+                       List<Source> out = new ArrayList<>();
+          diff --git a/dm/peanuts/import/nximport_jni.c b/dm/peanuts/import/nximport_jni.c
+          index 4dd1ad54..c014c4f9 100644
+          --- a/dm/peanuts/import/nximport_jni.c
+          +++ b/dm/peanuts/import/nximport_jni.c
+          @@ -30,6 +30,20 @@ static int json_raw(char **buf, size_t *n, size_t *cap, const char *s) {
+               memcpy(*buf + *n, s, l + 1); *n += l; return 0;
+           }
+
+          +// A Java string from bytes that may not be valid modified UTF-8 (a game's name cut mid-character, a path): NewStringUTF aborts on those under CheckJNI
+          +static jstring jstr(JNIEnv *env, const char *s) {
+          +    jsize n = (jsize)strlen(s);
+          +    jclass k = (*env)->FindClass(env, "java/lang/String"); if (!k) return NULL;
+          +    jmethodID m = (*env)->GetMethodID(env, k, "<init>", "([BLjava/lang/String;)V");
+          +    jbyteArray b = m ? (*env)->NewByteArray(env, n) : NULL;
+          +    jstring cs = b ? (*env)->NewStringUTF(env, "UTF-8") : NULL, out = NULL;
+          +    if (cs) { (*env)->SetByteArrayRegion(env, b, 0, n, (const jbyte *)s); out = (jstring)(*env)->NewObject(env, k, m, b, cs); }
+          +    if (cs) (*env)->DeleteLocalRef(env, cs);
+          +    if (b) (*env)->DeleteLocalRef(env, b);
+          +    (*env)->DeleteLocalRef(env, k);
+          +    return out;
+          +}
+          +
+           static const char *cstr(JNIEnv *env, jstring s) { return s ? (*env)->GetStringUTFChars(env, s, NULL) : NULL; }
+           static void cfree(JNIEnv *env, jstring s, const char *c) { if (s && c) (*env)->ReleaseStringUTFChars(env, s, c); }
+
+          @@ -51,7 +65,7 @@ JNIEXPORT jstring JNICALL Java_dev_peanuts_importer_Native_probe(JNIEnv *env, jc
+                       snprintf(num, sizeof num, ",\"size\":%llu,\"unpack\":%llu,\"check\":%llu}", info[i].size, info[i].unpack, info[i].check); bad |= json_raw(&b, &bn, &bc, num);
+                   }
+                   bad |= json_raw(&b, &bn, &bc, "]");
+          -        if (!bad) out = (*env)->NewStringUTF(env, b);
+          +        if (!bad) out = jstr(env, b);
+                   free(b);
+               }
+               free(info); cfree(env, file, p); return out;
+          @@ -66,7 +80,7 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_icon(JNIEnv *env, jclass
+           typedef struct Cb { JNIEnv *env; jobject cb; jmethodID on; } Cb;
+           static void jprogress(void *user, const char *step, long long done, long long total) {
+               Cb *c = user; if (!c->cb) return;
+          -    jstring s = (*c->env)->NewStringUTF(c->env, step);
+          +    jstring s = jstr(c->env, step);
+               (*c->env)->CallVoidMethod(c->env, c->cb, c->on, s, (jlong)done, (jlong)total);
+               if (s) (*c->env)->DeleteLocalRef(c->env, s);
+               if ((*c->env)->ExceptionCheck(c->env)) (*c->env)->ExceptionClear(c->env);   // a throwing callback does not stop the writer
+          @@ -93,7 +107,7 @@ JNIEXPORT jint JNICALL Java_dev_peanuts_importer_Native_firmwareFonts(JNIEnv *en
+           }
+
+           JNIEXPORT jstring JNICALL Java_dev_peanuts_importer_Native_lastError(JNIEnv *env, jclass cls) {
+          -    return (*env)->NewStringUTF(env, nximport_last_error());
+          +    return jstr(env, nximport_last_error());
+           }
+
+           JNIEXPORT void JNICALL Java_dev_peanuts_importer_Native_setThreads(JNIEnv *env, jclass cls, jint n) { nximport_set_threads((int)n); }
+          PATCH_END
+          git apply --index /tmp/v2.patch   # build 2: not debuggable, safe text from the importer, crashes shown on screen
           git add -A
           git -c user.name=build -c user.email=build@localhost commit -q -m "0.1.11 + PR 1215 + Monster Hunter Rise"
           git show --stat --oneline HEAD | tail -25
