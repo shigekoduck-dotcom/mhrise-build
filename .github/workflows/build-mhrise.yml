@@ -280,6 +280,54 @@ jobs:
            JNIEXPORT void JNICALL Java_dev_peanuts_importer_Native_setThreads(JNIEnv *env, jclass cls, jint n) { nximport_set_threads((int)n); }
           PATCH_END
           git apply --index /tmp/v2.patch   # build 2: not debuggable, safe text from the importer, crashes shown on screen
+          cat > /tmp/v3.patch <<'PATCH_END'
+          diff --git a/android/app/src/main/java/dev/peanuts/ui/CompanionPort.java b/android/app/src/main/java/dev/peanuts/ui/CompanionPort.java
+          index 8dcfc323..5789200d 100644
+          --- a/android/app/src/main/java/dev/peanuts/ui/CompanionPort.java
+          +++ b/android/app/src/main/java/dev/peanuts/ui/CompanionPort.java
+          @@ -221,16 +221,9 @@ final class CompanionPort {
+                   boolean fresh = f.isFile() && System.currentTimeMillis() - f.lastModified() < NAMES_TTL;
+                   String text = null;
+                   if (fresh) text = read(f);
+          -        if (text == null) {
+          -            try {
+          -                Class<?> k = Class.forName(CATALOG);
+          -                String url = (String) k.getDeclaredField("NAMES").get(null);
+          -                Method get = k.getDeclaredMethod("get", String.class); get.setAccessible(true);
+          -                text = (String) get.invoke(null, url);
+          -                new JSONArray(text);   // well-formed before it is kept
+          -                f.getParentFile().mkdirs();
+          -                Files.write(f.toPath(), text.getBytes(StandardCharsets.UTF_8));
+          -            } catch (Throwable t) { Log.w("peanuts", "catalog names: " + cause(t)); text = f.isFile() ? read(f) : null; }   // stale beats nothing
+          +        if (text == null) {   // MHRise build: never the network under this lock (a slow raw.githubusercontent.com held the scan and froze the screen)
+          +            text = f.isFile() ? read(f) : null;
+          +            if (!fetching) { fetching = true; new Thread(() -> fetchNames(f), "peanuts-names").start(); }
+                   }
+                   if (text != null) {
+                       try {
+          @@ -242,6 +235,20 @@ final class CompanionPort {
+                   return out;
+               }
+
+          +    private static boolean fetching;   // one try per process
+          +    private static void fetchNames(File f) {
+          +        try {
+          +            Class<?> k = Class.forName(CATALOG);
+          +            String url = (String) k.getDeclaredField("NAMES").get(null);
+          +            Method get = k.getDeclaredMethod("get", String.class); get.setAccessible(true);
+          +            String text = (String) get.invoke(null, url);
+          +            new JSONArray(text);   // well-formed before it is kept
+          +            f.getParentFile().mkdirs();
+          +            Files.write(f.toPath(), text.getBytes(StandardCharsets.UTF_8));
+          +            resetNames();   // the next scan reads them
+          +        } catch (Throwable t) { Log.w("peanuts", "catalog names: " + cause(t)); }
+          +    }
+          +
+               /** Forgets the in-memory names (Refresh): the file is re-read, or re-fetched when a day old */
+               static synchronized void resetNames() { names = null; }
+
+          PATCH_END
+          git apply --index /tmp/v3.patch   # build 3: the game names download no longer blocks the folder scan
           git add -A
           git -c user.name=build -c user.email=build@localhost commit -q -m "0.1.11 + PR 1215 + Monster Hunter Rise"
           git show --stat --oneline HEAD | tail -25
@@ -307,4 +355,3 @@ jobs:
           name: peanuts-mhrise-apk
           path: /tmp/pn/src/android/app/out/*.apk
           if-no-files-found: error
-          
